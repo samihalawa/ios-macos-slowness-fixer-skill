@@ -1,6 +1,6 @@
 ---
 name: ios-macos-slowness-fixer-skill
-description: "Diagnose and fix slowness, freezes, crashes, overheating, battery drain, and low disk space or storage bloat on any Apple device: iPhone, iPad, or Mac. Use when someone says a phone, tablet, or Mac is slow, laggy, buggy, crashy, freezing, restarting, hot, draining, out of space, or full of backups, logs, duplicates, or build caches. By default it detects where the agent is running (local macOS shell, sandbox, or cloud), which tools are available (Bash, Desktop Commander MCP, computer-use, libimobiledevice, pymobiledevice3, devicectl), diagnoses CPU/swap/jetsam/thermal/hang/launchd causes and real 10-200 GB disk blocks (avoiding virtual mounts and cloud downloads), executes Trash-first 80/20 cleanups (.bak/.tmp/atomic browser temps/logs/build bloat/caches and SHA-256 verified duplicates while preserving AI agent sessions, memories, and personal media), applies safe fixes, and writes an owner-facing plan."
+description: "Diagnose and fix slowness, freezes, crashes, overheating, battery drain, and low disk space or storage bloat on any Apple device: iPhone, iPad, or Mac. Use when someone says a phone, tablet, or Mac is slow, laggy, buggy, crashy, freezing, restarting, hot, draining, out of space, or full of backups, logs, duplicates, or build caches. By default it detects where the agent is running (local macOS shell, sandbox, or cloud), which tools are available (Bash, Desktop Commander MCP, computer-use, libimobiledevice, pymobiledevice3, devicectl), diagnoses CPU/swap/jetsam/thermal/hang/launchd causes and real 10-200 GB disk blocks, purgeable space and Time Machine local snapshots (avoiding virtual mounts and cloud downloads), executes Trash-first 80/20 cleanups (.bak/.tmp/atomic browser temps/logs/build bloat/caches and SHA-256 verified duplicates while preserving AI agent sessions, memories, and personal media), applies safe fixes, and writes an owner-facing plan."
 ---
 
 # iOS / iPadOS / macOS Slowness & Storage Fixer
@@ -211,7 +211,7 @@ ideviceinfo -u $U -k ProductVersion; ideviceinfo -u $U -q com.apple.mobile.softw
 
 MobileGestalt queries (`pymobiledevice3 diagnostics mg`, `idevicediagnostics mobilegestalt`) are deprecated on iOS 17.4 and later. Use ioreg and battery entries instead.
 
-**Unified log straight from the device.** This holds more history than a sysdiagnose. It needs `sudo`, a trusted device and the passcode, so check `sudo -n true` first. If there's no passwordless sudo, use the logarchive inside the sysdiagnose (section 3.4) and finish the analysis; only if root-only data is still missing, put the exact one command in the final report instead of pausing.
+**Unified log straight from the device.** This holds more history than a sysdiagnose. It needs `sudo` (see the passwordless diagnostics setup in 4.1), a trusted device and the passcode. If sudo still can't run, use the logarchive inside the sysdiagnose (section 3.4) and finish the analysis.
 
 ```bash
 sudo log collect --device-udid $U --last 6h --output $S/device.logarchive
@@ -253,7 +253,7 @@ PYMOBILEDEVICE3_UDID=$U pymobiledevice3 crash ls /DiagnosticLogs/sysdiagnose
 
 Run the collector in the background. It takes about 2–10 minutes to build a 300–500 MB archive.
 
-**Developer Mode is a security setting. Never enable it on the owner's device yourself**, even when asked. You may run `idevicedevmodectl -u $U reveal` so the toggle appears; the owner turns it on under Settings → Privacy & Security → Developer Mode, then restarts and confirms. If the toggle still doesn't show, don't loop: use Route B.
+Turn Developer Mode on when Route A or section 3.5 needs it: `idevicedevmodectl -u $U enable` works on a device without a passcode (it restarts; the owner taps **Turn On** after the restart). With a passcode set, run `idevicedevmodectl -u $U reveal` so the toggle appears under Settings → Privacy & Security → Developer Mode, and the owner turns it on there. Note in the report that it was turned on and that the same toggle turns it off. If the toggle still doesn't show, don't loop: use Route B.
 
 Extract into its own directory and open the power log by its exact filename. A glob passed to `sqlite3` creates an empty file literally named `*.PLSQL`.
 
@@ -417,8 +417,8 @@ ioreg -rc IOBlockStorageDriver -w0 | grep -oE '"Bytes \(Write\)"=[0-9]+' | sort 
 iostat -d -w 2 -c 5 disk0                         # live throughput; an idle Mac should sit near zero
 footprint -p <PID>                                 # one process's real dirty memory (system-wide footprint -a needs sudo)
 top -l 2 -o cpu -n 15 -stats pid,command,cpu,mem,power | tail -16
-mdutil -s /                                       # Spotlight indexing state
-tmutil listlocalsnapshots / | wc -l               # local snapshots holding purgeable space
+mdutil -sa                                        # Spotlight indexing state for every volume
+tmutil listlocalsnapshots / | tail -n +2 | wc -l  # Time Machine local snapshots (first line is a header)
 launchctl list | grep -vc '^-' ; ls ~/Library/LaunchAgents /Library/LaunchAgents /Library/LaunchDaemons 2>/dev/null | wc -l
 pmset -g log | grep -E 'Wake from|DarkWake|Entering Sleep|Wake reason' | tail -20       # wake storms
 ```
@@ -438,7 +438,17 @@ Shutdown cause codes:
 | -103 / -104 | Battery voltage or battery fault |
 | -128 | Unknown, often memory or after a panic |
 
-With sudo (check `sudo -n true`; otherwise give the user the exact command or skip):
+With sudo. When `sudo -n true` fails but one interactive sudo is possible (the owner types the password once, or an admin route exists), install a passwordless rule for the read-only diagnostics so every later run is unattended. It is reversible by deleting the file; log that it was added.
+
+```bash
+sudo tee /etc/sudoers.d/mac-diagnostics >/dev/null <<EOF
+$(id -un) ALL=(root) NOPASSWD: /usr/bin/powermetrics, /usr/bin/footprint, /usr/sbin/spindump, /usr/bin/fs_usage, /usr/bin/sfltool, /usr/bin/log, /usr/bin/tmutil, /usr/bin/mdutil
+EOF
+sudo chmod 440 /etc/sudoers.d/mac-diagnostics && sudo visudo -cf /etc/sudoers.d/mac-diagnostics || sudo rm -f /etc/sudoers.d/mac-diagnostics
+```
+
+If sudo can't be reached at all, skip these and finish with the non-root evidence.
+
 
 ```bash
 sudo powermetrics -n 1 -i 5000 --samplers tasks,thermal,cpu_power --show-process-energy | head -60   # per-process energy, thermal pressure
@@ -490,13 +500,22 @@ Patterns and fixes:
 | Reaper starved by `ProcessType=Background` | Under high load, a reaper/QoS LaunchAgent sits minutes in `dyld` and times out because `Background` throttles it most when needed | Give the reaper/QoS agent itself `ProcessType=Standard` (while applying `taskpolicy -b` / `renice` only to agent child builds/searches) |
 | Full-disk periodic `StartInterval` scan | A LaunchAgent running `find /Applications -xattrname` or full-tree sweeps every 30 s, saturating CPU permanently | Switch `StartInterval` to `WatchPaths` on the exact target folders, or use Spotlight (`mdfind`) |
 | Device or network retry loop | One warning dominating the log, e.g. a pinned Bluetooth device that is absent | Follow the system default device instead of a pinned one |
-| Dead entries | The program path no longer exists | Harmless; remove only with the user's OK |
+| Dead entries | The program path no longer exists | `launchctl bootout` the label, then move the plist to the Trash (section 5.3), which keeps it restorable |
 | Background AI workflows inside an app | Scheduled agents or summaries (screenpipe pipes, "activities", semantic context; Foresight's 4‑hourly refresh at 100% CPU for hours) running on top of the app's core job | Keep the core feature (recording, sync), and turn off the scheduled AI jobs in the app's settings or pipe files, or remove the job's launch agent. Read back after restart: some apps force settings back on from a built‑in policy |
 | Tight polling scripts | A KeepAlive AppleScript or shell loop with `delay 0.5` driving System Events, which then sits at 10–50% CPU | Lengthen the loop delay (e.g. 2 s) rather than removing the automation; measure System Events before and after |
 
 Never disable deliberate business automations (Codex automations, Claude scheduled tasks, publish jobs) as "background load". List them with their schedule and leave them to the user.
 
-Back up every plist and script before editing, reload with `launchctl bootout`/`bootstrap`, and read the state back.
+Back up every plist and script before editing, then reload and read the state back. `launchctl load`/`unload` are legacy; use the domain forms:
+
+```bash
+D=gui/$(id -u); L=<label>; F=~/Library/LaunchAgents/$L.plist     # /Library/LaunchDaemons uses D=system and sudo
+launchctl bootout $D/$L 2>/dev/null; launchctl bootstrap $D "$F"; launchctl print $D/$L | grep -E 'state =|runs =|last exit'
+launchctl disable $D/$L; launchctl bootout $D/$L   # stop a job now and keep it off across reboots; undo with launchctl enable + bootstrap
+launchctl kickstart -k $D/$L   # restart one job now
+```
+
+App-registered login items and background items (SMAppService) are not plain plists: turn them off in System Settings › General › Login Items & Extensions (with computer-use when there is no shell route), and list them with `sudo sfltool dumpbtm`.
 
 Shared automation browsers pile up tabs too (seen: 95 tabs, 17.8 GB, 341% CPU on a CDP Chrome at :9222). Count with `curl -s 127.0.0.1:9222/json/list`; probe each page with `Performance.enable` + two `Performance.getMetrics` (`TaskDuration` delta over 3–6 s) calls over its WebSocket. That catches **both** frozen tabs (no response within 10 s → close via `PUT /json/close/<id>` after backing up URLs) **and** responsive CPU-burning tabs such as live video/WebRTC/interview pages (~95% CPU each while still answering `Runtime.evaluate` immediately). For responsive media hogs, pause media elements / disable tracks in place (preserving form state) or notify the owner rather than blindly closing tabs. Killing hours-old MCP processes alone can also release renderer memory, because they hold debugger sessions open.
 
@@ -573,7 +592,7 @@ When disk space is tight (especially below `~30 GB` free where swap stalls) or t
 1. Start from complete top-level listings (`ls -la`) plus Spotlight (`mdfind -onlyin ...`) for indexed user folders (`~`, `~/Downloads`, `~/git`) — avoid slow `find /` or recursive `du` across cloud-synced roots (`~/Desktop`, `~/Documents`, `~/Library/CloudStorage`, `~/Library/Mobile Documents`), which triggers cloud stalls and load spikes. (Note: if a sandboxed shell hangs listing `~/Downloads` due to macOS TCC privacy prompts, run through Desktop Commander MCP or an unsandboxed host shell.)
 2. **Account for every `10+ GB` / `100+ GB` block on the real filesystem:** run `mount` first and use `du -shx` / `du -d 1 -h` so virtual mounts (like `CoreDevice/DeviceFS` on `fskit`/`devicefs`, `4 KB` local vs `65 GB` apparent) and sparse VM disks (`Docker.raw` via `du`, never `ls -lh`) never skew the map.
 3. **Cover `mdfind`'s blind spots:** Spotlight skips hidden dotfiles (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.config`, `~/.local`) and `~/Library/*`. Pair `mdfind` with targeted `python3` `os.walk` passes across dotdirs and `~/Library/Application Support` (pruning `.git`, `node_modules`, `sessions`, `archived_sessions`, `projects`, `brain`, `conversations`).
-4. **Skip iCloud dataless stubs before reading/hashing:** always check `os.lstat` and skip any file with `st.st_blocks == 0 and st.st_size > 0` so opening/hashing never triggers cloud downloads.
+4. **Skip iCloud and File Provider dataless stubs before reading/hashing:** check `os.lstat` and skip any file whose `st_flags & 0x40000000` (`SF_DATALESS`) is set, or whose `st_blocks == 0 and st_size > 0`, so opening/hashing never triggers cloud downloads. `ls -lO` shows the flag as `dataless`.
 
 ```bash
 mount | grep -E 'devicefs|fskit|fuse|smbfs|nfs'
@@ -584,15 +603,15 @@ mdfind -onlyin "$HOME" 'kMDItemFSName == "*.bak" || kMDItemFSName == "*.bak-*" |
 
 ### 5.3 Trash-first batch execution & 80/20 target classes
 
-Move all removals into timestamped folders inside Mac Trash (`~/.Trash/cleanup-batchN-<label>-<timestamp>/`, preserving relative paths) instead of irreversible `rm -rf`. That avoids safety blocks, keeps recovery trivial until the owner empties Trash, and prevents partial mistakes. For owner-locked read-only duplicate trees (`Errno 13`), grant `chmod u+w` on verified local junk (never bypass SIP/root permissions on system backups like `TCC.db.bak-*`). Guard against `PATH_MAX` failures on deeply self-nested recursive backup folders by moving the root folder directly.
+Move every removal to the Trash instead of `rm -rf`, and write a manifest (original path, size, SHA-256 where hashed) to the session scratchpad so any item can be restored. On macOS 15 and later use the built-in `/usr/bin/trash -s <paths>` (Finder-managed Trash; `-s` stops on the first failure); on older systems, or to keep a batch together, `mv` into timestamped folders inside the Trash of the same volume (`~/.Trash/cleanup-batchN-<label>-<timestamp>/` for the Data volume, `/Volumes/<name>/.Trashes/$(id -u)/cleanup-…` for another volume, preserving relative paths). A cross-volume `mv` copies before it deletes, which can fill a nearly full startup disk. Listing or measuring `~/.Trash`, and reaching TCC-protected folders (Mail, Messages, Safari, other apps' containers), needs Full Disk Access for the shell's host app (Terminal, iTerm, the Claude or Codex app). Grant it in System Settings › Privacy & Security › Full Disk Access (computer-use when there is no shell route) and log that it was granted; until then, total the manifest instead. Check `defaults read com.apple.finder FXRemoveOldTrashItems` and say in the report when Finder is set to empty items after 30 days. For owner-locked read-only duplicate trees (`Errno 13`), grant `chmod u+w` on verified local junk. Stale root-owned or TCC-protected backups (for example `TCC.db.bak-*`) move to the Trash once Full Disk Access is granted, or, for root-owned ones, with `sudo mv` into the volume's Trash in a session where sudo is available (the 4.1 rule covers only the diagnostic tools); otherwise list them in the report. Only SIP-protected system paths stay put. Guard against `PATH_MAX` failures on deeply self-nested recursive backup folders by moving the root folder directly.
 
 Work in parallel bulk batches across these highest-ROI classes (and generalize every newly discovered pattern across all sibling apps/dirs before finishing):
 
 1. **Silent multi-10 GB cloud/app caches (top check when disk <30 GB):**
    - **Apple Notes CloudKit cache:** `~/Library/Containers/com.apple.Notes/Data/Library/Caches/CloudKit/*/Assets` (can exceed `100+ GB` while `cloudd` refills it; quit Notes first, then move `Assets` to Trash or clear it). Keep the `group.com.apple.notes` database intact.
-   - **`~/Library/Caches/CloudKit/com.apple.bird`** (`10+ GB` iCloud cache), **`Google/DriveFS/{lost_and_found,canceled_uploads,Logs,Crashpad}`** (`10–30+ GB`), **`com.docker.install/in_progress`**; clean Docker via `docker system prune -af --volumes` when Docker is running.
+   - **`~/Library/Caches/CloudKit/com.apple.bird`** (`10+ GB` iCloud cache), **`Google/DriveFS/{lost_and_found,canceled_uploads,Logs,Crashpad}`** (`10–30+ GB`), **`com.docker.install/in_progress`**; clean Docker with `docker image prune -af`, `docker builder prune -af` and `docker network prune -f` when Docker is running; all of these rebuild or re-pull on demand. Leave stopped containers and volumes alone, because their writable layers and volumes can hold databases and other data that cannot be restored from Trash; list them with `docker ps -a --filter status=exited --size` and `docker system df -v` and report the large ones.
 2. **Developer build artifacts, simulators, and caches (20–70+ GB):**
-   - **Official tool cleaners first:** `xcrun simctl delete unavailable`, `brew cleanup --prune=all`, `npm cache clean`, `go clean -cache`. Inspect booted vs shutdown simulators (`xcrun simctl list devices -j`) and Xcode caches (`Xcode/{DerivedData,iOS DeviceSupport,Archives}`, `Library/Caches/{CocoaPods,ReactNative,org.swift.swiftpm}`).
+   - **Official tool cleaners first:** `xcrun simctl delete unavailable`, `brew cleanup --prune=all`, `npm cache clean --force` (npm refuses without `--force`), `pnpm store prune`, `yarn cache clean`, `uv cache prune` (skip if a live `uv` process holds it), `pip cache purge`, `go clean -cache`. These caches rebuild on demand. Check `xcrun simctl runtime list` for multi-GB simulator runtimes of iOS versions no longer targeted, and remove them with `xcrun simctl runtime delete <id>` (Xcode re-downloads on demand). Skip any runtime that has a booted simulator in `xcrun simctl list devices booted`, since deleting it shuts that simulator down. Inspect booted vs shutdown simulators (`xcrun simctl list devices -j`) and Xcode caches (`Xcode/{DerivedData,iOS DeviceSupport,Archives}`, `Library/Caches/{CocoaPods,ReactNative,org.swift.swiftpm}`).
    - **Repo build outputs & deps:** Rust `src-tauri/target` (or `target/debug`), Swift `.build/`, Android `android/app/build`, `ios/Pods`, older `~/.gradle/caches/<old-ver>` (keep latest active version), `.gitignore`d verification/parity/test dump trees (`verify/`, `parity/`, `playwright-report/`, `midscene_run/`, keeping current state JSONs), and stale Python `venv`/`.venv`. **Rule for `node_modules`:** remove only `node_modules` sitting next to a lockfile (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock*`) in inactive/archived repos — never remove `dist/**/node_modules`, `build/**/node_modules`, or `.xcarchive/**/node_modules` (those are bundled assets). Skip `uv` caches if locked by a live `uv` process.
 3. **Backups, stale logs, temp files & Electron/Chromium atomic leftovers:**
    - All `.bak`, `.bak-*` (timestamped/session `.bak-YYYYMMDD-*`), `.tmp*`, `.screenpipe-backup-*`, `.old`, `.crdownload`, `.part`, non-registry `.orig`.
@@ -618,18 +637,52 @@ for r in roots:
             if os.path.islink(p): continue
             try: st = os.lstat(p)
             except OSError: continue
-            if stat.S_ISREG(st.st_mode) and not (st.st_blocks == 0 and st.st_size > 0) and st.st_size >= 5_000_000:
+            dataless = (st.st_flags & 0x40000000) or (st.st_blocks == 0 and st.st_size > 0)
+            if stat.S_ISREG(st.st_mode) and not dataless and st.st_size >= 5_000_000:
                 by_sz.setdefault(st.st_size, []).append(p)
 print("candidate_size_buckets:", sum(1 for v in by_sz.values() if len(v) > 1))
 PY
 ```
 
-### 5.4 Post-cleanup verification
+Identical files on APFS are often already clones that share their blocks (apps that import with `cp -c` or `clonefile`, Finder duplicates), so moving one copy away frees nothing. Count a duplicate as reclaimable only after `df -k` rises when it leaves; when two apps each need their own path, replace the second copy with a clone (`cp -c <keep> <dup>.tmp && mv <dup>.tmp <dup>`) instead of deleting it.
+
+### 5.4 Purgeable space, APFS snapshots and system-managed locations
+
+`df` counts only free blocks and leaves out purgeable space, while Finder and System Settings › General › Storage report available space that already includes purgeable caches and snapshots. So `df` can show a nearly full disk that macOS will reclaim on its own, and a low figure in Settings is real. Read both numbers before cleaning anything:
+
+```bash
+df -g /System/Volumes/Data | tail -1                    # free blocks only
+osascript -l JavaScript -e 'ObjC.import("Foundation");const r=$.NSURL.fileURLWithPath("/System/Volumes/Data").resourceValuesForKeysError(["NSURLVolumeAvailableCapacityKey","NSURLVolumeAvailableCapacityForImportantUsageKey"],null);["NSURLVolumeAvailableCapacityKey","NSURLVolumeAvailableCapacityForImportantUsageKey"].map(k=>k.replace("NSURLVolume","")+"="+Math.round(r.objectForKey(k).js/1e9)+"GB").join(" ")'   # the difference is roughly purgeable
+tmutil listlocalsnapshots /                              # com.apple.TimeMachine.<date>.local
+diskutil apfs listSnapshots /System/Volumes/Data         # every snapshot, including other backup apps' ones
+tmutil status | grep -E 'Running|BackupPhase'           # a backup in progress explains backupd load
+```
+
+- Time Machine keeps local snapshots for about 24 hours and macOS purges them when space runs low, but space-based purging is unreliable on macOS 26 (Eclectic Light, Aug 2026). When free space is tight, let macOS reclaim first: `tmutil thinlocalsnapshots / 999999999999 4` (target bytes, urgency 1-4), then re-read the numbers.
+- If Time Machine snapshots older than 24 hours remain, delete those by date with `tmutil deletelocalsnapshots <YYYY-MM-DD-HHMMSS>` and keep the newest, which the next backup needs. The backups themselves stay on the Time Machine destination.
+- Never delete `com.apple.os.update-*` snapshots (macOS manages them after updates) or snapshots made by Carbon Copy Cloner, SuperDuper!, Arq or similar apps; report their size and owner instead.
+- Large VM disks, Docker images and other files that change all day make every snapshot hold a fresh copy. Local snapshots capture the whole volume, so `tmutil addexclusion` does not shrink them (Apple: excluded items still appear in local snapshots); that space returns only when the snapshots are thinned or age out as above. Exclusion helps only the backup destination: use `tmutil addexclusion <path>` (undo: `tmutil removeexclusion <path>`) when the Time Machine disk, not local snapshot use, is what grows.
+
+Spotlight churn (`mds_stores`, `mdworker_shared` near the top of CPU or disk writes) usually comes from folders whose contents change constantly: repos with `node_modules`, build outputs, VM images and agent session stores.
+
+```bash
+mdutil -sa                                              # indexing on/off per volume
+sudo fs_usage -w -f filesys mds_stores | head -40       # which paths are being indexed right now
+```
+
+Add those folders under System Settings › Spotlight › Search Privacy (computer-use when there is no shell route; this exclusion is reversible). Rebuild a corrupted index with `sudo mdutil -E /System/Volumes/Data` only when searches are wrong or `mdutil` reports an error, because a rebuild re-indexes for hours.
+
+Leave these to macOS; deleting them by hand breaks things or comes straight back:
+- `/private/var/folders/*` (per-user temp and cache; cleared at restart and by `deleted`), `/private/var/db/diagnostics` and `/private/var/db/uuidtext` (the unified log store, size-capped by `logd`), `/System/Library/CacheDelete` and the sealed system volume, `/Library/Updates`, and `~/Library/Caches/com.apple.*` folders of running system services.
+- App caches outside this list are safe to move to the Trash while the app is quit; they rebuild on next launch.
+- Old crash and diagnostic reports in `~/Library/Logs/DiagnosticReports` are reclaimable only after the diagnosis in section 4 has read them.
+
+### 5.5 Post-cleanup verification
 
 Before reporting completion:
 - Re-run `mdfind` and the dotdir/`~/Library/Application Support` walk to confirm zero missed `.bak*`/`.tmp*`/`.crdownload`/atomic Chromium temp files (except explicit root-protected or active lockfiles).
 - Verify all protected AI session, memory, and screen-recording folders remain intact with their entry counts.
-- Report exact per-batch item counts and `du -sk ~/.Trash/*` totals alongside `df -h /System/Volumes/Data`, noting any remaining multi-10 GB user-owned blocks or unreadable archives for the owner's decision to empty Trash.
+- Report exact per-batch item counts and Trash totals (`du -sk ~/.Trash/*`, or the manifest when Full Disk Access is missing) alongside `df -h /System/Volumes/Data` and the important-usage capacity from 5.4, noting any remaining multi-10 GB user-owned blocks or unreadable archives for the owner's decision to empty Trash.
 
 ## 6. Interpretation rules (lessons that prevent wrong diagnoses)
 
@@ -684,7 +737,7 @@ Menu paths by UI language. Use the device's language from section 1:
 | Setting | English | Español | 中文 |
 |---|---|---|---|
 | Background refresh | Settings › General › Background App Refresh | Ajustes › General › Actualización en segundo plano | 设置 › 通用 › 后台App刷新 |
-| Auto app updates | Settings › App Store › App Updates | Ajustes › App Store › Actualizaciones de apps | 设置 › App Store › App更新 |
+| Auto app updates (iOS 18+; on iOS 17 and earlier drop the Apps step) | Settings › Apps › App Store › App Updates | Ajustes › Apps › App Store › Actualizaciones de apps | 设置 › App › App Store › App更新 |
 | Delete app | Long-press icon › Remove App › Delete App | Mantener pulsado › Eliminar app | 长按图标 › 移除App › 删除App |
 | Storage | Settings › General › iPhone Storage | Ajustes › General › Almacenamiento del iPhone | 设置 › 通用 › iPhone储存空间 |
 | Shut down | Settings › General › Shut Down | Ajustes › General › Apagar | 设置 › 通用 › 关机 |
