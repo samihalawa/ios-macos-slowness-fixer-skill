@@ -677,6 +677,7 @@ networkQuality $NQM -v -c > $S/nq.json 2>/dev/null || networkQuality $NQM -v
 python3 -I - $S/nq.json <<'E'
 import json,sys
 d=json.load(open(sys.argv[1])); g=lambda k:d.get(k)
+if g('error_code') is not None: sys.exit(f"networkQuality failed: {g('error_domain')} {g('error_code')} (a failed test, not zero speed)")
 print('iface',g('interface_name'),'down Mbps',round((g('dl_throughput') or 0)/1e6,1),'up Mbps',round((g('ul_throughput') or 0)/1e6,1),
       'RPM',g('responsiveness'),'idle RTT ms',g('base_rtt'))
 E
@@ -721,7 +722,7 @@ E
 
 - Gateway loss or a p95 several times the median: the problem is the local radio link.
 - Gateway spikes at a steady cadence (a typical gap of 5–10 samples at 0.2 s, i.e. every 1–2 s) on an otherwise good link: the AWDL pattern (AirDrop, AirPlay and Handoff hopping channels).
-- Gateway clean but `1.1.1.1` slow or lossy: upstream (ISP, cellular, or the router's own queue).
+- Gateway clean but `1.1.1.1` slow or lossy: upstream (ISP, cellular, or the router's own queue). Total loss to `1.1.1.1` while `networkQuality` completes means ICMP is filtered, not that the line is down; confirm with an application probe such as `curl -so /dev/null -w '%{time_connect} %{time_total}\n' https://1.1.1.1`.
 - Both clean but pages still hang before loading: DNS or a proxy.
 
 DNS: what resolves for whom, and how fast.
