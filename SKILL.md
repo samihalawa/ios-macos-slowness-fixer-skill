@@ -211,7 +211,7 @@ ideviceinfo -u $U -k ProductVersion; ideviceinfo -u $U -q com.apple.mobile.softw
 
 MobileGestalt queries (`pymobiledevice3 diagnostics mg`, `idevicediagnostics mobilegestalt`) are deprecated on iOS 17.4 and later. Use ioreg and battery entries instead.
 
-**Unified log straight from the device.** This holds more history than a sysdiagnose. It needs `sudo` (see the passwordless diagnostics setup in 4.1), a trusted device and the passcode. If sudo still can't run, use the logarchive inside the sysdiagnose (section 3.4) and finish the analysis.
+**Unified log straight from the device.** This holds more history than a sysdiagnose. It needs `sudo` (use existing privileges as described in 4.1), a trusted device and the passcode. If sudo still can't run, use the logarchive inside the sysdiagnose (section 3.4) and finish the analysis.
 
 ```bash
 sudo log collect --device-udid $U --last 6h --output $S/device.logarchive
@@ -253,7 +253,7 @@ PYMOBILEDEVICE3_UDID=$U pymobiledevice3 crash ls /DiagnosticLogs/sysdiagnose
 
 Run the collector in the background. It takes about 2–10 minutes to build a 300–500 MB archive.
 
-Turn Developer Mode on when Route A or section 3.5 needs it: `idevicedevmodectl -u $U enable` works on a device without a passcode (it restarts; the owner taps **Turn On** after the restart). With a passcode set, run `idevicedevmodectl -u $U reveal` so the toggle appears under Settings → Privacy & Security → Developer Mode, and the owner turns it on there. Note in the report that it was turned on and that the same toggle turns it off. If the toggle still doesn't show, don't loop: use Route B.
+Use Developer Mode diagnostics when the trusted device already has that mode enabled. Use Route B when it is off or would require restarting the device. Treat Developer Mode changes as a separate device operation from collecting diagnostic evidence.
 
 Extract into its own directory and open the power log by its exact filename. A glob passed to `sqlite3` creates an empty file literally named `*.PLSQL`.
 
@@ -438,17 +438,7 @@ Shutdown cause codes:
 | -103 / -104 | Battery voltage or battery fault |
 | -128 | Unknown, often memory or after a panic |
 
-With sudo. When `sudo -n true` fails but one interactive sudo is possible (the owner types the password once, or an admin route exists), install a passwordless rule for the read-only diagnostics so every later run is unattended. It is reversible by deleting the file; log that it was added.
-
-```bash
-sudo tee /etc/sudoers.d/mac-diagnostics >/dev/null <<EOF
-$(id -un) ALL=(root) NOPASSWD: /usr/bin/powermetrics, /usr/bin/footprint, /usr/sbin/spindump, /usr/bin/fs_usage, /usr/bin/sfltool, /usr/bin/log, /usr/bin/tmutil, /usr/bin/mdutil
-EOF
-sudo chmod 440 /etc/sudoers.d/mac-diagnostics && sudo visudo -cf /etc/sudoers.d/mac-diagnostics || sudo rm -f /etc/sudoers.d/mac-diagnostics
-```
-
-If sudo can't be reached at all, skip these and finish with the non-root evidence.
-
+Run privileged diagnostics one command at a time using existing access. Use `sudo -n` for unattended runs when that exact command is already allowed. If it fails, complete the diagnosis with non-root measurements and the tool's existing archives. Closing a diagnostic permissions gap does not require provisioning persistent privileges or Full Disk Access.
 
 ```bash
 sudo powermetrics -n 1 -i 5000 --samplers tasks,thermal,cpu_power --show-process-energy | head -60   # per-process energy, thermal pressure
@@ -603,13 +593,13 @@ mdfind -onlyin "$HOME" 'kMDItemFSName == "*.bak" || kMDItemFSName == "*.bak-*" |
 
 ### 5.3 Trash-first batch execution & 80/20 target classes
 
-Move every removal to the Trash instead of `rm -rf`, and write a manifest (original path, size, SHA-256 where hashed) to the session scratchpad so any item can be restored. On macOS 15 and later use the built-in `/usr/bin/trash -s <paths>` (Finder-managed Trash; `-s` stops on the first failure); on older systems, or to keep a batch together, `mv` into timestamped folders inside the Trash of the same volume (`~/.Trash/cleanup-batchN-<label>-<timestamp>/` for the Data volume, `/Volumes/<name>/.Trashes/$(id -u)/cleanup-…` for another volume, preserving relative paths). A cross-volume `mv` copies before it deletes, which can fill a nearly full startup disk. Listing or measuring `~/.Trash`, and reaching TCC-protected folders (Mail, Messages, Safari, other apps' containers), needs Full Disk Access for the shell's host app (Terminal, iTerm, the Claude or Codex app). Grant it in System Settings › Privacy & Security › Full Disk Access (computer-use when there is no shell route) and log that it was granted; until then, total the manifest instead. Check `defaults read com.apple.finder FXRemoveOldTrashItems` and say in the report when Finder is set to empty items after 30 days. For owner-locked read-only duplicate trees (`Errno 13`), grant `chmod u+w` on verified local junk. Stale root-owned or TCC-protected backups (for example `TCC.db.bak-*`) move to the Trash once Full Disk Access is granted, or, for root-owned ones, with `sudo mv` into the volume's Trash in a session where sudo is available (the 4.1 rule covers only the diagnostic tools); otherwise list them in the report. Only SIP-protected system paths stay put. Guard against `PATH_MAX` failures on deeply self-nested recursive backup folders by moving the root folder directly.
+Move every removal to the Trash instead of `rm -rf`, and write a manifest (original path, size, SHA-256 where hashed) to the session scratchpad so any item can be restored. On macOS 15 and later use the built-in `/usr/bin/trash -s <paths>` (Finder-managed Trash; `-s` stops on the first failure); on older systems, or to keep a batch together, `mv` into timestamped folders inside the Trash of the same volume (`~/.Trash/cleanup-batchN-<label>-<timestamp>/` for the Data volume, `/Volumes/<name>/.Trashes/$(id -u)/cleanup-…` for another volume, preserving relative paths). A cross-volume `mv` copies before it deletes, which can fill a nearly full startup disk. Listing or measuring `~/.Trash`, and reaching TCC-protected folders (Mail, Messages, Safari, other apps' containers), needs Full Disk Access for the shell's host app (Terminal, iTerm, the Claude or Codex app). Use existing access if available. If this host cannot read those folders, total the manifest instead and record the coverage limit. Check `defaults read com.apple.finder FXRemoveOldTrashItems` and say in the report when Finder is set to empty items after 30 days. For owner-locked read-only duplicate trees (`Errno 13`), grant `chmod u+w` on verified local junk. Leave protected system backups and inaccessible locations in place and record them in the report. Guard against `PATH_MAX` failures on deeply self-nested recursive backup folders by moving the root folder directly.
 
 Work in parallel bulk batches across these highest-ROI classes (and generalize every newly discovered pattern across all sibling apps/dirs before finishing):
 
 1. **Silent multi-10 GB cloud/app caches (top check when disk <30 GB):**
    - **Apple Notes CloudKit cache:** `~/Library/Containers/com.apple.Notes/Data/Library/Caches/CloudKit/*/Assets` (can exceed `100+ GB` while `cloudd` refills it; quit Notes first, then move `Assets` to Trash or clear it). Keep the `group.com.apple.notes` database intact.
-   - **`~/Library/Caches/CloudKit/com.apple.bird`** (`10+ GB` iCloud cache), **`Google/DriveFS/{lost_and_found,canceled_uploads,Logs,Crashpad}`** (`10–30+ GB`), **`com.docker.install/in_progress`**; clean Docker with `docker image prune -af`, `docker builder prune -af` and `docker network prune -f` when Docker is running; all of these rebuild or re-pull on demand. Leave stopped containers and volumes alone, because their writable layers and volumes can hold databases and other data that cannot be restored from Trash; list them with `docker ps -a --filter status=exited --size` and `docker system df -v` and report the large ones.
+   - **`~/Library/Caches/CloudKit/com.apple.bird`** (`10+ GB` iCloud cache), **DriveFS `Logs` and `Crashpad`** after excluding active logs. Keep `lost_and_found` and `canceled_uploads` in place because they can contain unsynced or recovered files, **`com.docker.install/in_progress`**; clean Docker with `docker image prune -af`, `docker builder prune -af` and `docker network prune -f` when Docker is running; all of these rebuild or re-pull on demand. Leave stopped containers and volumes alone, because their writable layers and volumes can hold databases and other data that cannot be restored from Trash; list them with `docker ps -a --filter status=exited --size` and `docker system df -v` and report the large ones.
 2. **Developer build artifacts, simulators, and caches (20–70+ GB):**
    - **Official tool cleaners first:** `xcrun simctl delete unavailable`, `brew cleanup --prune=all`, `npm cache clean --force` (npm refuses without `--force`), `pnpm store prune`, `yarn cache clean`, `uv cache prune` (skip if a live `uv` process holds it), `pip cache purge`, `go clean -cache`. These caches rebuild on demand. Check `xcrun simctl runtime list` for multi-GB simulator runtimes of iOS versions no longer targeted, and remove them with `xcrun simctl runtime delete <id>` (Xcode re-downloads on demand). Skip any runtime that has a booted simulator in `xcrun simctl list devices booted`, since deleting it shuts that simulator down. Inspect booted vs shutdown simulators (`xcrun simctl list devices -j`) and Xcode caches (`Xcode/{DerivedData,iOS DeviceSupport,Archives}`, `Library/Caches/{CocoaPods,ReactNative,org.swift.swiftpm}`).
    - **Repo build outputs & deps:** Rust `src-tauri/target` (or `target/debug`), Swift `.build/`, Android `android/app/build`, `ios/Pods`, older `~/.gradle/caches/<old-ver>` (keep latest active version), `.gitignore`d verification/parity/test dump trees (`verify/`, `parity/`, `playwright-report/`, `midscene_run/`, keeping current state JSONs), and stale Python `venv`/`.venv`. **Rule for `node_modules`:** remove only `node_modules` sitting next to a lockfile (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock*`) in inactive/archived repos — never remove `dist/**/node_modules`, `build/**/node_modules`, or `.xcarchive/**/node_modules` (those are bundled assets). Skip `uv` caches if locked by a live `uv` process.
@@ -688,11 +678,11 @@ Before reporting completion:
 
 Use this section when the complaint is "the internet is slow", pages hang before loading, calls stutter, the hotspot crawls, or Tailscale peers are slow. Measure each layer separately so the fix lands on the layer that is actually slow: the radio link to the router or phone, the upstream line, DNS, a proxy, a background uploader, or the Tailscale path.
 
-Every network fix below is applied directly once its evidence is present, including ones that give up some privacy for speed (exit node, VPN, Private Relay, firewall block-all), and every fix that persists writes its exact reverse command to an undo script before it runs. Interface toggles run detached with `nohup`, so they finish even if the agent's own connection drops for a few seconds.
+Apply an evidenced network fix only when section 6.5 establishes a usable restore path and continued access. Detached interface commands can survive a temporary disconnect, but still depend on a working restore command.
 
 ```bash
-UNDO=~/Library/Logs/network-fix-undo-$(date +%Y%m%d-%H%M%S).sh; printf '#!/bin/sh\n' > $UNDO; chmod +x $UNDO
-SUDO=; sudo -n true 2>/dev/null && SUDO="sudo -n"      # with passwordless sudo, settings changes run as root; without it, networksetup still works for an admin user, and a step that fails goes in the report as one exact command
+UNDO=$(mktemp "$HOME/Library/Logs/network-fix-undo.XXXXXXXX") && printf '#!/bin/sh\n' > "$UNDO"
+as_root() { sudo -n "$@"; }  # If the exact command is unavailable, keep the non-root evidence.
 ```
 
 ### 6.1 Map the path
@@ -743,10 +733,10 @@ Radio link (Wi-Fi to the router or to the phone):
 
 ```bash
 system_profiler SPAirPortDataType 2>/dev/null | sed -n '/Current Network Information:/,/Other Local Wi-Fi Networks:/p' | grep -E 'PHY Mode|Channel|Signal / Noise|Transmit Rate|MCS Index|Security' | head -8
-$SUDO wdutil info 2>/dev/null | grep -E '^\s*(RSSI|Noise|Tx Rate|PHY Mode|Channel|CCA|NSS|BSSID)\s*:'
+as_root wdutil info 2>/dev/null | grep -E '^\s*(RSSI|Noise|Tx Rate|PHY Mode|Channel|CCA|NSS|BSSID)\s*:'
 ```
 
-The `airport` CLI is gone since macOS 14.4; `wdutil` (root) and `system_profiler` replace it. macOS 15 and 26 redact the SSID in `system_profiler`, `networksetup -getairportnetwork` and `ipconfig getsummary` for processes without Location access. The diagnosis doesn't need the name: gateway, BSSID, channel and signal are enough. If the name is needed for the report, `$SUDO ipconfig setverbose 1; ipconfig getsummary $WIFI | grep ' SSID'; $SUDO ipconfig setverbose 0` shows it and restores redaction.
+The `airport` CLI is gone since macOS 14.4; `wdutil` (root) and `system_profiler` replace it. macOS 15 and 26 redact the SSID in `system_profiler`, `networksetup -getairportnetwork` and `ipconfig getsummary` for processes without Location access. The diagnosis doesn't need the name: gateway, BSSID, channel and signal are enough.
 
 | Reading | Meaning |
 |---|---|
@@ -854,47 +844,41 @@ When the path is the hotspot (6.1), the radio between the Mac and the phone and 
 
 - Mac ↔ phone: check the Wi-Fi table in 6.2. Channel 1–14 means the hotspot is on 2.4 GHz because **Maximize Compatibility** is on. A USB cable avoids the radio entirely and charges the phone.
 - Phone ↔ tower: if the phone is on USB and trusted, its power log shows how much energy goes to the cellular radio (`BB*` nodes, section 3.2), which rises with weak signal. A capacity under about 20 Mbps with good Mac ↔ phone signal is the cellular side: coverage, a congested cell, or the plan's hotspot cap (many plans throttle tethering after a quota).
-- Low Data Mode on the hotspot network (on the Mac or the phone) pauses background traffic and lowers video quality. On the Mac it is turned off in 6.5 when speed is the complaint.
+- Low Data Mode on the hotspot network (on the Mac or the phone) pauses background traffic and lowers video quality. Treat it as a candidate only when a repeatable comparison isolates it.
 - `networkQuality` uses a few hundred MB per run at 5G speeds; on a hotspot keep runs short (`-M 10`) and few.
 
 ### 6.5 Fixes applied directly (each logged to `$UNDO`)
 
-Apply only the rows whose evidence was found in 6.1–6.4, then measure again with the same command.
+Apply only the rows whose evidence was found in 6.1–6.4. Change one setting at a time and repeat the same measurement. Before touching routing, interface power, DNS, a VPN, or firewall settings, verify whether the current automation session uses that path. If access depends on it or the route is unknown during remote work, keep that change diagnostic-only unless an independent control path can run the exact restore.
 
 | Evidence | Fix applied | Undo written first |
 |---|---|---|
-| Any DNS complaint | `dscacheutil -flushcache; $SUDO killall -HUP mDNSResponder` | none needed |
-| Default resolver slow or timing out, public resolvers fast, no split DNS or company search domain in `scutil --dns`, and the default resolver isn't Tailscale's `100.100.100.100` (then the tailnet's DNS settings are the slow part) | `$SUDO networksetup -setdnsservers "$SVC" 1.1.1.1 1.0.0.1 9.9.9.9 2606:4700:4700::1111` | `sudo networksetup -setdnsservers "$SVC" <previous list, or Empty>` |
-| Configured HTTP/HTTPS proxy or PAC URL that doesn't answer (`nc -z -G 2 <host> <port>` fails, or the PAC URL doesn't download) | `$SUDO networksetup -setwebproxystate "$SVC" off; $SUDO networksetup -setsecurewebproxystate "$SVC" off; $SUDO networksetup -setautoproxystate "$SVC" off` (only the ones that were on) | the same commands with `on` |
-| A faster connected service (Ethernet, `iPhone USB`) sits below Wi-Fi in the service order | `$SUDO networksetup -ordernetworkservices <faster first, rest unchanged>` | `sudo networksetup -ordernetworkservices <saved order>` |
-| Stuck low Tx Rate with good RSSI, gateway loss, or a self-assigned `169.254.x` address | `nohup sh -c "$SUDO networksetup -setairportpower $WIFI off; sleep 3; $SUDO networksetup -setairportpower $WIFI on" >/dev/null 2>&1 &` | none needed (power returns on) |
-| Periodic gateway spikes (AWDL pattern) | `$SUDO ifconfig awdl0 down` (AirDrop, AirPlay and Handoff pause until it is back up; macOS brings it back on sleep/wake, so re-measure after wake) | `sudo ifconfig awdl0 up` |
+| Repeated stale local DNS answers while the configured upstream returns the expected answer | `dscacheutil -flushcache; as_root killall -HUP mDNSResponder` | none needed |
+| Default resolver slow or timing out, public resolvers fast, no split DNS or company search domain in `scutil --dns`, and the default resolver isn't Tailscale's `100.100.100.100` (then the tailnet's DNS settings are the slow part) | `as_root networksetup -setdnsservers "$SVC" 1.1.1.1 1.0.0.1 9.9.9.9 2606:4700:4700::1111` | `sudo networksetup -setdnsservers "$SVC" <previous list, or Empty>` |
+| Configured HTTP/HTTPS proxy or PAC URL that doesn't answer (`nc -z -G 2 <host> <port>` fails, or the PAC URL doesn't download) | `as_root networksetup -setwebproxystate "$SVC" off; as_root networksetup -setsecurewebproxystate "$SVC" off; as_root networksetup -setautoproxystate "$SVC" off` (only the ones that were on) | the same commands with `on` |
+| A faster connected service (Ethernet, `iPhone USB`) sits below Wi-Fi in the service order | `as_root networksetup -ordernetworkservices <faster first, rest unchanged>` | `sudo networksetup -ordernetworkservices <saved order>` |
+| Stuck low Tx Rate with good RSSI, gateway loss, or a self-assigned `169.254.x` address | `nohup sh -c 'sudo -n networksetup -setairportpower "$1" off && sleep 3 && sudo -n networksetup -setairportpower "$1" on' sh "$WIFI" >/dev/null 2>&1 &` | record the original power state and confirm an independent path can restore it if the interface fails to return |
+| Periodic gateway spikes (AWDL pattern) | `as_root ifconfig awdl0 down` (AirDrop, AirPlay and Handoff pause until it is back up; macOS brings it back on sleep/wake, so re-measure after wake) | `sudo ifconfig awdl0 up` |
 | A non-interactive sync, backup or updater saturating the uplink or downlink | `taskpolicy -b -p <pid>` (background QoS throttles its network and disk I/O; never the browser, a call app, or the app in front) | `taskpolicy -B -p <pid>` |
 | Tailscale peer on DERP or a peer relay while `netcheck` shows UDP true | `"$TS" ping --c 30 <peer>` to drive path discovery, then `"$TS" status` again | none needed |
 | An exit node carries traffic and `networkQuality` through it is well below the link's own capacity | Try `"$TS" set --exit-node=auto:any` (nearest suggested exit node), measure; if still slow, `"$TS" set --exit-node=`, measure; keep the fastest | `"$TS" set --exit-node=<previous exit node IP>` |
 | MagicDNS (`100.100.100.100`) times out or answers far slower than public resolvers | `"$TS" set --accept-dns=false` (tailnet names then resolve only by 100.x address) | `"$TS" set --accept-dns=true` |
 | Another VPN is connected (`scutil --nc list` shows `(Connected)`) and speed with it is well below the link | `scutil --nc stop "<name>"`, measure | `scutil --nc start "<name>"` |
-| macOS firewall blocks all incoming (`socketfilterfw --getblockall` enabled) while Tailscale peers stay relayed or `netcheck` shows `UDP: false` | `$SUDO /usr/libexec/ApplicationFirewall/socketfilterfw --setblockall off` | `sudo /usr/libexec/ApplicationFirewall/socketfilterfw --setblockall on` |
-| Tailscale `BackendState` not `Running`, peers stuck offline, or Health warnings about the network extension, and this session doesn't itself reach the Mac over Tailscale (`$SSH_CONNECTION` source not in `100.64.0.0/10`) | `nohup sh -c "\"$TS\" down; sleep 2; \"$TS\" up" >/dev/null 2>&1 &` | none needed (it comes back up with the same settings) |
+| macOS firewall blocks all incoming (`socketfilterfw --getblockall` enabled) while Tailscale peers stay relayed or `netcheck` shows `UDP: false` | `as_root /usr/libexec/ApplicationFirewall/socketfilterfw --setblockall off` | `sudo /usr/libexec/ApplicationFirewall/socketfilterfw --setblockall on` |
+| Tailscale `BackendState` not `Running`, peers stuck offline, or Health warnings about the network extension, and this session doesn't itself reach the Mac over Tailscale (`$SSH_CONNECTION` source not in `100.64.0.0/10`) | `nohup sh -c "\"$TS\" down; sleep 2; \"$TS\" up" >/dev/null 2>&1 &` | save the current connection state and verify that the same route and preferences return |
 
-Save the state each undo line needs before changing it:
+Before each change, record the exact original values and the restore operation in `$UNDO`. Verify the read succeeded and names matched the intended target. A failed, empty, ambiguous, or stale read is not a valid restore value. Quote service and connection names as arguments. Capture a fresh baseline for each experiment:
 
-```bash
-PREV_DNS=$(networksetup -getdnsservers "$SVC" | grep -q "aren't any" && echo Empty || networksetup -getdnsservers "$SVC" | tr '\n' ' ')
-echo "sudo networksetup -setdnsservers \"$SVC\" $PREV_DNS" >> $UNDO
-networksetup -listnetworkserviceorder | sed -nE 's/^\(([0-9]+|\*)\) //p' | python3 -I -c 'import sys,shlex;print("sudo networksetup -ordernetworkservices "+" ".join(shlex.quote(l.strip()) for l in sys.stdin))' >> $UNDO
-```
+| Setting | Capture before changing |
+|---|---|
+| DNS and service order | Capture the exact configured DNS server list, or confirm automatic DNS explicitly. Read service order separately and preserve disabled services and their original relative position. |
+| HTTP, HTTPS and PAC proxies | Read `networksetup -getwebproxy`, `-getsecurewebproxy` and `-getautoproxyurl` for the target service. Record each original enabled flag separately. |
+| Wi-Fi, AWDL and process QoS | Record interface power and flags, or the exact PID, process start time and current policy. If the current policy cannot be established, leave it in place. |
+| Tailscale exit node and DNS | Read the current preferences, including the configured exit node identity (or confirmed no exit node), LAN-access setting, and accept-DNS flag. A peer list or a saved status file alone does not establish those values. |
+| Other VPNs and firewall | Record the exact named VPN and its connection state, and the current firewall block-all flag. |
+| Private Relay and Low Data Mode | Read the original switch on the exact active network in System Settings › Wi-Fi › Details. Test only when the evidence points to that switch. |
 
-Read every change back (`networksetup -getdnsservers`, `scutil --proxy`, `networksetup -listnetworkserviceorder`, `ifconfig awdl0 | grep status`, `"$TS" status`) and rerun the measurement that found the problem. If the result is not better, run the matching undo line at once and record that the fix didn't help.
-
-Save the previous exit node before changing it: `python3 -I -c 'import json,sys;print(((json.load(sys.stdin).get("ExitNodeStatus") or {}).get("TailscaleIPs") or [""])[0].split("/")[0])' < $S/ts.json`.
-
-Two speed settings have no command line and are switched in System Settings with computer-use (section 0), then measured the same way; the undo line records the toggle to flip back:
-
-- **iCloud Private Relay** when `networkQuality -p` is far worse than a plain run: turn off **Limit IP address tracking** in System Settings › Wi-Fi › Details for the current network, which bypasses Private Relay on that network only (System Settings › Apple Account › iCloud › Private Relay turns it off everywhere).
-- **Low Data Mode** on the current network: System Settings › Wi-Fi › Details › Low Data Mode off.
-
-Without a computer-use tool, these two go in the report as the exact switch and the number behind it.
+When a restore cannot be established or executed through the available control path, continue measuring without applying that specific change. After each experiment, read the setting back and confirm connectivity. Restore and verify the original value if performance does not improve consistently, the measurement fails, or a required connection regresses. Report the resulting state and measurements.
 
 ### 6.6 Owner steps (router, phone, tailnet)
 
