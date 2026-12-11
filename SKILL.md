@@ -635,7 +635,7 @@ Before reporting completion:
 
 Use this section when the complaint is "the internet is slow", pages hang before loading, calls stutter, the hotspot crawls, or Tailscale peers are slow. Measure each layer separately so the fix lands on the layer that is actually slow: the radio link to the router or phone, the upstream line, DNS, a proxy, a background uploader, or the Tailscale path.
 
-Every network fix below is applied directly once its evidence is present, and every fix that persists writes its exact reverse command to an undo script before it runs. Interface toggles run detached with `nohup`, so they finish even if the agent's own connection drops for a few seconds.
+Every network fix below is applied directly once its evidence is present, including ones that give up some privacy for speed (exit node, VPN, Private Relay, firewall block-all), and every fix that persists writes its exact reverse command to an undo script before it runs. Interface toggles run detached with `nohup`, so they finish even if the agent's own connection drops for a few seconds.
 
 ```bash
 UNDO=~/Library/Logs/network-fix-undo-$(date +%Y%m%d-%H%M%S).sh; printf '#!/bin/sh\n' > $UNDO; chmod +x $UNDO
@@ -653,6 +653,8 @@ IF=$(route -n get default | awk '/interface:/{print $2}'); GW=$(route -n get def
 SVC=$(networksetup -listnetworkserviceorder | awk -v i="$IF" '/^\([0-9*]+\) /{sub(/^\([0-9*]+\) /,""); n=$0} $0 ~ "Device: "i"\\)" {print n; exit}')
 echo "if=$IF gw=$GW service=$SVC wifi=$WIFI"
 netstat -rn -f inet | grep -E '^(default|0/1|128\.0/1) '  # more than one VPN claiming default = two tunnels fighting
+scutil --nc list | grep -i connected                     # system and app VPNs that are up
+/usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate --getblockall --getstealthmode
 ```
 
 Read the path from these:
@@ -794,7 +796,7 @@ When the path is the hotspot (6.1), the radio between the Mac and the phone and 
 
 - Mac ↔ phone: check the Wi-Fi table in 6.2. Channel 1–14 means the hotspot is on 2.4 GHz because **Maximize Compatibility** is on. A USB cable avoids the radio entirely and charges the phone.
 - Phone ↔ tower: if the phone is on USB and trusted, its power log shows how much energy goes to the cellular radio (`BB*` nodes, section 3.2), which rises with weak signal. A capacity under about 20 Mbps with good Mac ↔ phone signal is the cellular side: coverage, a congested cell, or the plan's hotspot cap (many plans throttle tethering after a quota).
-- Low Data Mode on the hotspot network (on the Mac or the phone) pauses background traffic and can lower video quality. It helps a capped plan and hurts speed; it is the owner's choice.
+- Low Data Mode on the hotspot network (on the Mac or the phone) pauses background traffic and lowers video quality. On the Mac it is turned off in 6.5 when speed is the complaint.
 - `networkQuality` uses a few hundred MB per run at 5G speeds; on a hotspot keep runs short (`-M 10`) and few.
 
 ### 6.5 Fixes applied directly (each logged to `$UNDO`)
@@ -811,6 +813,10 @@ Apply only the rows whose evidence was found in 6.1–6.4, then measure again wi
 | Periodic gateway spikes (AWDL pattern) | `$SUDO ifconfig awdl0 down` (AirDrop, AirPlay and Handoff pause until it is back up; macOS brings it back on sleep/wake, so re-measure after wake) | `sudo ifconfig awdl0 up` |
 | A non-interactive sync, backup or updater saturating the uplink or downlink | `taskpolicy -b -p <pid>` (background QoS throttles its network and disk I/O; never the browser, a call app, or the app in front) | `taskpolicy -B -p <pid>` |
 | Tailscale peer on DERP or a peer relay while `netcheck` shows UDP true | `"$TS" ping --c 30 <peer>` to drive path discovery, then `"$TS" status` again | none needed |
+| An exit node carries traffic and `networkQuality` through it is well below the link's own capacity | Try `"$TS" set --exit-node=auto:any` (nearest suggested exit node), measure; if still slow, `"$TS" set --exit-node=`, measure; keep the fastest | `"$TS" set --exit-node=<previous exit node IP>` |
+| MagicDNS (`100.100.100.100`) times out or answers far slower than public resolvers | `"$TS" set --accept-dns=false` (tailnet names then resolve only by 100.x address) | `"$TS" set --accept-dns=true` |
+| Another VPN is connected (`scutil --nc list` shows `(Connected)`) and speed with it is well below the link | `scutil --nc stop "<name>"`, measure | `scutil --nc start "<name>"` |
+| macOS firewall blocks all incoming (`socketfilterfw --getblockall` enabled) while Tailscale peers stay relayed or `netcheck` shows `UDP: false` | `$SUDO /usr/libexec/ApplicationFirewall/socketfilterfw --setblockall off` | `sudo /usr/libexec/ApplicationFirewall/socketfilterfw --setblockall on` |
 | Tailscale `BackendState` not `Running`, peers stuck offline, or Health warnings about the network extension, and this session doesn't itself reach the Mac over Tailscale (`$SSH_CONNECTION` source not in `100.64.0.0/10`) | `nohup sh -c "\"$TS\" down; sleep 2; \"$TS\" up" >/dev/null 2>&1 &` | none needed (it comes back up with the same settings) |
 
 Save the state each undo line needs before changing it:
@@ -823,16 +829,22 @@ networksetup -listnetworkserviceorder | sed -nE 's/^\(([0-9]+|\*)\) //p' | pytho
 
 Read every change back (`networksetup -getdnsservers`, `scutil --proxy`, `networksetup -listnetworkserviceorder`, `ifconfig awdl0 | grep status`, `"$TS" status`) and rerun the measurement that found the problem. If the result is not better, run the matching undo line at once and record that the fix didn't help.
 
-Settings that stay with the owner because they trade security, privacy or cost for speed: turning off an exit node or another VPN, `tailscale set --accept-dns=false` (breaks MagicDNS names), iCloud Private Relay and **Limit IP address tracking**, Low Data Mode, and router changes. Put them in the report with the number that justifies each.
+Save the previous exit node before changing it: `python3 -I -c 'import json,sys;print(((json.load(sys.stdin).get("ExitNodeStatus") or {}).get("TailscaleIPs") or [""])[0].split("/")[0])' < $S/ts.json`.
+
+Two speed settings have no command line and are switched in System Settings with computer-use (section 0), then measured the same way; the undo line records the toggle to flip back:
+
+- **iCloud Private Relay** when `networkQuality -p` is far worse than a plain run: turn off **Limit IP address tracking** in System Settings › Wi-Fi › Details for the current network, which bypasses Private Relay on that network only (System Settings › Apple Account › iCloud › Private Relay turns it off everywhere).
+- **Low Data Mode** on the current network: System Settings › Wi-Fi › Details › Low Data Mode off.
+
+Without a computer-use tool, these two go in the report as the exact switch and the number behind it.
 
 ### 6.6 Owner steps (router, phone, tailnet)
 
 Put only the ones the evidence supports in the report:
 
-- **Router**, from Apple's recommended Wi-Fi settings: WPA3 Personal (or WPA2/WPA3 Transitional), all bands on, channel Auto, 20 MHz on 2.4 GHz and Auto width on 5/6 GHz, WMM on, and only one device doing DHCP and NAT (no double NAT). Low RPM with good capacity: turn on SQM / Smart Queue Management if the router has it.
-- **Hotspot**: iPhone Settings › Personal Hotspot › **Maximize Compatibility** off (5 GHz); prefer a USB cable; phone near a window, not in a pocket; Settings › Cellular › Cellular Data Options › Voice & Data › **5G On** where coverage is good; Data Mode › **Allow More Data on 5G** when the plan allows it.
-- **Tailscale, hard NAT or blocked UDP**: turn on UPnP, NAT-PMP or PCP on the home router; allow outbound UDP for Tailscale in any third-party firewall; a tailnet admin can add a Peer Relay on a well-connected node so relayed traffic avoids DERP. A slow exit node: choose a nearer one (`tailscale set --exit-node=auto:any` follows Tailscale's suggestion) or turn it off when the privacy it gives isn't needed.
-- **iCloud Private Relay** (System Settings › Apple Account › iCloud › Private Relay) adds a hop for Safari and DNS; if `networkQuality -p` is far worse than without `-p`, the owner can turn it off per network.
+- **Router**, from Apple's recommended Wi-Fi settings: all bands on, channel Auto, 20 MHz on 2.4 GHz and Auto width on 5/6 GHz, WMM on, and only one device doing DHCP and NAT (no double NAT). Low RPM with good capacity: turn on SQM / Smart Queue Management if the router has it.
+- **Hotspot** (on the phone): Settings › Personal Hotspot › **Maximize Compatibility** off (5 GHz); prefer a USB cable; phone near a window, not in a pocket; Settings › Cellular › Cellular Data Options › Voice & Data › **5G On** where coverage is good; Data Mode › **Allow More Data on 5G** when the plan allows it.
+- **Tailscale, hard NAT or blocked UDP**: turn on UPnP, NAT-PMP or PCP on the home router; allow outbound UDP for Tailscale in any third-party firewall (LuLu, Little Snitch); a tailnet admin can add a Peer Relay on a well-connected node so relayed traffic avoids DERP.
 
 ## 7. Interpretation rules (lessons that prevent wrong diagnoses)
 
@@ -867,7 +879,7 @@ brew install libimobiledevice ideviceinstaller     # missing tooling
 - Never kill processes you didn't start without the user's OK when other agents or sessions may own them. Leftovers older than the current sessions, whose parent is a dead or detached session, are the usual safe set.
 - Restarting the Mac clears swap. Recommend it; don't do it without asking.
 - Settings changes on the user's own Mac (Spotlight exclusions, login items) are applied directly when they fix the diagnosed cause.
-- Network fixes (DNS, dead proxies, service order, Wi-Fi reassociation, AWDL, uplink hogs, Tailscale path) follow section 6.5: applied directly from evidence, each with its undo line written first.
+- Network fixes (DNS, dead proxies, service order, Wi-Fi reassociation, AWDL, uplink hogs, exit node, other VPNs, firewall block-all, Private Relay, Low Data Mode, Tailscale path) follow section 6.5: applied directly from evidence, each with its undo line written first.
 
 ### Owner-doable (on the device; always explain, never do silently)
 
