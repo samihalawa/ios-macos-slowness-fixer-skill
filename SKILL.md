@@ -639,7 +639,7 @@ Every network fix below is applied directly once its evidence is present, includ
 
 ```bash
 UNDO=~/Library/Logs/network-fix-undo-$(date +%Y%m%d-%H%M%S).sh; printf '#!/bin/sh\n' > $UNDO; chmod +x $UNDO
-SUDO=; sudo -n true 2>/dev/null && SUDO="sudo -n"      # root-only steps run only with passwordless sudo; otherwise they go in the report as one exact command
+SUDO=; sudo -n true 2>/dev/null && SUDO="sudo -n"      # with passwordless sudo, settings changes run as root; without it, networksetup still works for an admin user, and a step that fails goes in the report as one exact command
 ```
 
 ### 6.1 Map the path
@@ -650,7 +650,11 @@ scutil --nwi | sed -n '1,25p'                           # which interfaces are r
 networksetup -listnetworkserviceorder | grep -E '^\('
 WIFI=$(networksetup -listallhardwareports | awk '/Hardware Port: Wi-Fi/{getline; print $2}')
 IF=$(route -n get default | awk '/interface:/{print $2}'); GW=$(route -n get default | awk '/gateway:/{print $2}')
-SVC=$(networksetup -listnetworkserviceorder | awk -v i="$IF" '/^\([0-9*]+\) /{sub(/^\([0-9*]+\) /,""); n=$0} $0 ~ "Device: "i"\\)" {print n; exit}')
+svc_for(){ networksetup -listnetworkserviceorder | awk -v i="$1" '/^\([0-9*]+\) /{sub(/^\([0-9*]+\) /,""); n=$0} $0 ~ "Device: "i"\\)" {print n; exit}'; }
+SVC=$(svc_for "$IF")
+# A VPN utun usually has no network service: point DNS/proxy fixes at the physical service under it (6.5 handles the VPN itself)
+[ -z "$SVC" ] && for d in $(scutil --nwi | awk '/^ *en[0-9]+ :/{print $1}'); do SVC=$(svc_for "$d"); [ -n "$SVC" ] && break; done
+NQM=; { [ "$GW" = 172.20.10.1 ] || [ "$SVC" = "iPhone USB" ] || [ "$SVC" = "Bluetooth PAN" ]; } && NQM="-M 10"   # cap test data on a hotspot
 echo "if=$IF gw=$GW service=$SVC wifi=$WIFI"
 netstat -rn -f inet | grep -E '^(default|0/1|128\.0/1) '  # more than one VPN claiming default = two tunnels fighting
 scutil --nc list | grep -i connected                     # system and app VPNs that are up
@@ -669,7 +673,7 @@ Read the path from these:
 ### 6.2 Measure: capacity, responsiveness, link, DNS
 
 ```bash
-networkQuality -v -c > $S/nq.json 2>/dev/null || networkQuality -v      # add -M 10 on hotspot to cap cellular data use
+networkQuality $NQM -v -c > $S/nq.json 2>/dev/null || networkQuality $NQM -v
 python3 -I - $S/nq.json <<'E'
 import json,sys
 d=json.load(open(sys.argv[1])); g=lambda k:d.get(k)
@@ -806,10 +810,10 @@ Apply only the rows whose evidence was found in 6.1–6.4, then measure again wi
 | Evidence | Fix applied | Undo written first |
 |---|---|---|
 | Any DNS complaint | `dscacheutil -flushcache; $SUDO killall -HUP mDNSResponder` | none needed |
-| Default resolver slow or timing out, public resolvers fast, no split DNS or company search domain in `scutil --dns`, and the default resolver isn't Tailscale's `100.100.100.100` (then the tailnet's DNS settings are the slow part) | `networksetup -setdnsservers "$SVC" 1.1.1.1 1.0.0.1 9.9.9.9 2606:4700:4700::1111` | `networksetup -setdnsservers "$SVC" <previous list, or Empty>` |
-| Configured HTTP/HTTPS proxy or PAC URL that doesn't answer (`nc -z -G 2 <host> <port>` fails, or the PAC URL doesn't download) | `networksetup -setwebproxystate "$SVC" off; networksetup -setsecurewebproxystate "$SVC" off; networksetup -setautoproxystate "$SVC" off` (only the ones that were on) | the same commands with `on` |
-| A faster connected service (Ethernet, `iPhone USB`) sits below Wi-Fi in the service order | `networksetup -ordernetworkservices <faster first, rest unchanged>` | `networksetup -ordernetworkservices <saved order>` |
-| Stuck low Tx Rate with good RSSI, gateway loss, or a self-assigned `169.254.x` address | `nohup sh -c "networksetup -setairportpower $WIFI off; sleep 3; networksetup -setairportpower $WIFI on" >/dev/null 2>&1 &` | none needed (power returns on) |
+| Default resolver slow or timing out, public resolvers fast, no split DNS or company search domain in `scutil --dns`, and the default resolver isn't Tailscale's `100.100.100.100` (then the tailnet's DNS settings are the slow part) | `$SUDO networksetup -setdnsservers "$SVC" 1.1.1.1 1.0.0.1 9.9.9.9 2606:4700:4700::1111` | `sudo networksetup -setdnsservers "$SVC" <previous list, or Empty>` |
+| Configured HTTP/HTTPS proxy or PAC URL that doesn't answer (`nc -z -G 2 <host> <port>` fails, or the PAC URL doesn't download) | `$SUDO networksetup -setwebproxystate "$SVC" off; $SUDO networksetup -setsecurewebproxystate "$SVC" off; $SUDO networksetup -setautoproxystate "$SVC" off` (only the ones that were on) | the same commands with `on` |
+| A faster connected service (Ethernet, `iPhone USB`) sits below Wi-Fi in the service order | `$SUDO networksetup -ordernetworkservices <faster first, rest unchanged>` | `sudo networksetup -ordernetworkservices <saved order>` |
+| Stuck low Tx Rate with good RSSI, gateway loss, or a self-assigned `169.254.x` address | `nohup sh -c "$SUDO networksetup -setairportpower $WIFI off; sleep 3; $SUDO networksetup -setairportpower $WIFI on" >/dev/null 2>&1 &` | none needed (power returns on) |
 | Periodic gateway spikes (AWDL pattern) | `$SUDO ifconfig awdl0 down` (AirDrop, AirPlay and Handoff pause until it is back up; macOS brings it back on sleep/wake, so re-measure after wake) | `sudo ifconfig awdl0 up` |
 | A non-interactive sync, backup or updater saturating the uplink or downlink | `taskpolicy -b -p <pid>` (background QoS throttles its network and disk I/O; never the browser, a call app, or the app in front) | `taskpolicy -B -p <pid>` |
 | Tailscale peer on DERP or a peer relay while `netcheck` shows UDP true | `"$TS" ping --c 30 <peer>` to drive path discovery, then `"$TS" status` again | none needed |
@@ -823,8 +827,8 @@ Save the state each undo line needs before changing it:
 
 ```bash
 PREV_DNS=$(networksetup -getdnsservers "$SVC" | grep -q "aren't any" && echo Empty || networksetup -getdnsservers "$SVC" | tr '\n' ' ')
-echo "networksetup -setdnsservers \"$SVC\" $PREV_DNS" >> $UNDO
-networksetup -listnetworkserviceorder | sed -nE 's/^\(([0-9]+|\*)\) //p' | python3 -I -c 'import sys,shlex;print("networksetup -ordernetworkservices "+" ".join(shlex.quote(l.strip()) for l in sys.stdin))' >> $UNDO
+echo "sudo networksetup -setdnsservers \"$SVC\" $PREV_DNS" >> $UNDO
+networksetup -listnetworkserviceorder | sed -nE 's/^\(([0-9]+|\*)\) //p' | python3 -I -c 'import sys,shlex;print("sudo networksetup -ordernetworkservices "+" ".join(shlex.quote(l.strip()) for l in sys.stdin))' >> $UNDO
 ```
 
 Read every change back (`networksetup -getdnsservers`, `scutil --proxy`, `networksetup -listnetworkserviceorder`, `ifconfig awdl0 | grep status`, `"$TS" status`) and rerun the measurement that found the problem. If the result is not better, run the matching undo line at once and record that the fix didn't help.
