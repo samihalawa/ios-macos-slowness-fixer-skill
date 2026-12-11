@@ -644,6 +644,8 @@ print("candidate_size_buckets:", sum(1 for v in by_sz.values() if len(v) > 1))
 PY
 ```
 
+Identical files on APFS are often already clones that share their blocks (apps that import with `cp -c` or `clonefile`, Finder duplicates), so moving one copy away frees nothing. Count a duplicate as reclaimable only after `df -k` rises when it leaves; when two apps each need their own path, replace the second copy with a clone (`cp -c <keep> <dup>.tmp && mv <dup>.tmp <dup>`) instead of deleting it.
+
 ### 5.4 Purgeable space, APFS snapshots and system-managed locations
 
 `df` counts only free blocks and leaves out purgeable space, while Finder and System Settings › General › Storage report available space that already includes purgeable caches and snapshots. So `df` can show a nearly full disk that macOS will reclaim on its own, and a low figure in Settings is real. Read both numbers before cleaning anything:
