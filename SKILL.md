@@ -1,11 +1,11 @@
 ---
 name: ios-macos-slowness-fixer-skill
-description: "Diagnose and fix slowness, freezes, crashes, overheating, battery drain, and low disk space or storage bloat on any Apple device: iPhone, iPad, or Mac. Use when someone says a phone, tablet, or Mac is slow, laggy, buggy, crashy, freezing, restarting, hot, draining, out of space, or full of backups, logs, duplicates, or build caches. By default it detects where the agent is running (local macOS shell, sandbox, or cloud), which tools are available (Bash, Desktop Commander MCP, computer-use, libimobiledevice, pymobiledevice3, devicectl), diagnoses CPU/swap/jetsam/thermal/hang/launchd causes and real 10-200 GB disk blocks (avoiding virtual mounts and cloud downloads), executes Trash-first 80/20 cleanups (.bak/.tmp/atomic browser temps/logs/build bloat/caches and SHA-256 verified duplicates while preserving AI agent sessions, memories, and personal media), applies safe fixes, and writes an owner-facing plan."
+description: "Diagnose and fix slowness, freezes, crashes, overheating, battery drain, and low disk space or storage bloat, and slow Wi-Fi, 5G hotspot, DNS or Tailscale on any Apple device: iPhone, iPad, or Mac. Use when someone says a phone, tablet, or Mac is slow, laggy, buggy, crashy, freezing, restarting, hot, draining, out of space, or full of backups, logs, duplicates, or build caches, or its internet, hotspot or Tailscale is slow. By default it detects where the agent is running (local macOS shell, sandbox, or cloud), which host tools are available, diagnoses CPU/swap/jetsam/thermal/hang/launchd causes and real 10-200 GB disk blocks, executes Trash-first 80/20 cleanups (.bak/.tmp/atomic browser temps/logs/build bloat/caches and SHA-256 verified duplicates while preserving AI agent sessions, memories, and personal media), measures networks layer by layer (networkQuality, wdutil, DNS, Tailscale direct vs relay), applies undoable fixes, and writes an owner-facing plan."
 ---
 
 # iOS / iPadOS / macOS Slowness & Storage Fixer
 
-Find the real reason an Apple device is slow, crashy, or out of disk space from the device's own records, fix and clean what an agent can safely handle, and give the owner a short, convincing plan for the rest.
+Find the real reason an Apple device is slow, crashy, out of disk space, or on a slow connection from the device's own records, fix and clean what an agent can safely handle, and give the owner a short, convincing plan for the rest.
 
 Evidence beats intuition. Every claim in the final report must trace to a log, counter, or table read in this run.
 
@@ -631,9 +631,213 @@ Before reporting completion:
 - Verify all protected AI session, memory, and screen-recording folders remain intact with their entry counts.
 - Report exact per-batch item counts and `du -sk ~/.Trash/*` totals alongside `df -h /System/Volumes/Data`, noting any remaining multi-10 GB user-owned blocks or unreadable archives for the owner's decision to empty Trash.
 
-## 6. Interpretation rules (lessons that prevent wrong diagnoses)
+## 6. Mac network speed: Wi-Fi, 5G / iPhone hotspot, DNS, Tailscale
+
+Use this section when the complaint is "the internet is slow", pages hang before loading, calls stutter, the hotspot crawls, or Tailscale peers are slow. Measure each layer separately so the fix lands on the layer that is actually slow: the radio link to the router or phone, the upstream line, DNS, a proxy, a background uploader, or the Tailscale path.
+
+Every network fix below is applied directly once its evidence is present, and every fix that persists writes its exact reverse command to an undo script before it runs. Interface toggles run detached with `nohup`, so they finish even if the agent's own connection drops for a few seconds.
+
+```bash
+UNDO=~/Library/Logs/network-fix-undo-$(date +%Y%m%d-%H%M%S).sh; printf '#!/bin/sh\n' > $UNDO; chmod +x $UNDO
+SUDO=; sudo -n true 2>/dev/null && SUDO="sudo -n"      # root-only steps run only with passwordless sudo; otherwise they go in the report as one exact command
+```
+
+### 6.1 Map the path
+
+```bash
+route -n get default | awk '/interface:|gateway:/{print $1,$2}'
+scutil --nwi | sed -n '1,25p'                           # which interfaces are reachable, including utun (VPN / Tailscale)
+networksetup -listnetworkserviceorder | grep -E '^\('
+WIFI=$(networksetup -listallhardwareports | awk '/Hardware Port: Wi-Fi/{getline; print $2}')
+IF=$(route -n get default | awk '/interface:/{print $2}'); GW=$(route -n get default | awk '/gateway:/{print $2}')
+SVC=$(networksetup -listnetworkserviceorder | awk -v i="$IF" '/^\([0-9*]+\) /{sub(/^\([0-9*]+\) /,""); n=$0} $0 ~ "Device: "i"\\)" {print n; exit}')
+echo "if=$IF gw=$GW service=$SVC wifi=$WIFI"
+netstat -rn -f inet | grep -E '^(default|0/1|128\.0/1) '  # more than one VPN claiming default = two tunnels fighting
+```
+
+Read the path from these:
+
+| Evidence | Path |
+|---|---|
+| `IF` = Wi-Fi device, gateway `172.20.10.1` | iPhone Personal Hotspot over Wi-Fi (Apple's hotspot subnet is 172.20.10.0/28) |
+| Service named `iPhone USB` carries the default route | Hotspot over USB cable (usually the fastest, most stable tether) |
+| Service `Bluetooth PAN` | Hotspot over Bluetooth (slow by design, around 1–3 Mbps) |
+| Default route on a `utun` interface | A VPN or a Tailscale exit node carries all traffic |
+
+### 6.2 Measure: capacity, responsiveness, link, DNS
+
+```bash
+networkQuality -v -c > $S/nq.json 2>/dev/null || networkQuality -v      # add -M 10 on hotspot to cap cellular data use
+python3 -I - $S/nq.json <<'E'
+import json,sys
+d=json.load(open(sys.argv[1])); g=lambda k:d.get(k)
+print('iface',g('interface_name'),'down Mbps',round((g('dl_throughput') or 0)/1e6,1),'up Mbps',round((g('ul_throughput') or 0)/1e6,1),
+      'RPM',g('responsiveness'),'idle RTT ms',g('base_rtt'))
+E
+networkQuality -s -v -I "$IF" -M 15                     # sequential: separates download-only from upload-only bufferbloat
+```
+
+`networkQuality` reports throughput plus **responsiveness** in round-trips per minute (RPM) under load. Apple grades it Low / Medium / High and, for Low, points to Smart Queue Management (SQM) on the router. Good capacity with Low RPM means bufferbloat in the router or modem, not Wi-Fi. Compare runs on the same interface; `-I en0` vs `-I <tether if>` compares the two paths directly, and `-p` runs it through iCloud Private Relay to show what Relay costs.
+
+Radio link (Wi-Fi to the router or to the phone):
+
+```bash
+system_profiler SPAirPortDataType 2>/dev/null | sed -n '/Current Network Information:/,/Other Local Wi-Fi Networks:/p' | grep -E 'PHY Mode|Channel|Signal / Noise|Transmit Rate|MCS Index|Security' | head -8
+$SUDO wdutil info 2>/dev/null | grep -E '^\s*(RSSI|Noise|Tx Rate|PHY Mode|Channel|CCA|NSS|BSSID)\s*:'
+```
+
+The `airport` CLI is gone since macOS 14.4; `wdutil` (root) and `system_profiler` replace it. macOS 15 and 26 redact the SSID in `system_profiler`, `networksetup -getairportnetwork` and `ipconfig getsummary` for processes without Location access. The diagnosis doesn't need the name: gateway, BSSID, channel and signal are enough. If the name is needed for the report, `$SUDO ipconfig setverbose 1; ipconfig getsummary $WIFI | grep ' SSID'; $SUDO ipconfig setverbose 0` shows it and restores redaction.
+
+| Reading | Meaning |
+|---|---|
+| RSSI −30 to −65 dBm, SNR (signal minus noise) above 25 dB | Healthy link |
+| RSSI below −72 dBm or SNR below 20 dB | Weak link: distance, walls, or the phone in a pocket |
+| Channel 1–14 | 2.4 GHz: slow and crowded. On a hotspot it means **Maximize Compatibility** is on |
+| Tx Rate far below the PHY mode's normal (e.g. under 100 Mbps on 802.11ax with RSSI above −60) | Stuck rate after roaming or sleep; reassociate (6.5) |
+| CCA above 50% | The channel is busy with neighbours; router channel to Auto, or 5/6 GHz |
+
+Gateway jitter: one ping run separates the local radio from everything upstream.
+
+```bash
+ping -c 150 -i 0.2 "$GW" > $S/gw.txt 2>&1 || ping -c 40 "$GW" > $S/gw.txt 2>&1
+ping -c 40 -i 0.2 1.1.1.1 > $S/wan.txt 2>&1 || ping -c 20 1.1.1.1 > $S/wan.txt 2>&1
+python3 -I - $S/gw.txt $S/wan.txt <<'E'
+import re,sys,statistics as st
+for f in sys.argv[1:]:
+  t=[float(x) for x in re.findall(r'time=([\d.]+)',open(f).read())]; sent=int((re.findall(r'(\d+) packets transmitted',open(f).read()) or ['0'])[0])
+  if not t: print(f,'no replies'); continue
+  med=st.median(t); s=sorted(t); spikes=[i for i,x in enumerate(t) if x>max(4*med,30)]
+  gaps=[b-a for a,b in zip(spikes,spikes[1:])]
+  print(f.split('/')[-1],'loss%',round(100*(1-len(t)/max(sent,1)),1),'median',round(med,1),'p95',round(s[int(.95*(len(s)-1))],1),'max',s[-1],
+        'spikes',len(spikes),'typical gap',st.median(gaps) if gaps else '-')
+E
+```
+
+- Gateway loss or a p95 several times the median: the problem is the local radio link.
+- Gateway spikes at a steady cadence (a typical gap of 5–10 samples at 0.2 s, i.e. every 1–2 s) on an otherwise good link: the AWDL pattern (AirDrop, AirPlay and Handoff hopping channels).
+- Gateway clean but `1.1.1.1` slow or lossy: upstream (ISP, cellular, or the router's own queue).
+- Both clean but pages still hang before loading: DNS or a proxy.
+
+DNS: what resolves for whom, and how fast.
+
+```bash
+scutil --dns | grep -E '^resolver|nameserver\[|domain|search domain|flags|reach' | head -40
+SYS_NS=$(scutil --dns | awk '/^resolver #1/{f=1} f&&/nameserver\[0\]/{print $3; exit}')
+for ns in "$SYS_NS" 1.1.1.1 9.9.9.9; do
+  printf '%-16s' "$ns"; for d in apple.com github.com wikipedia.org cloudflare.com amazon.com example.org; do
+    dig @"$ns" +tries=1 +time=2 "$d" A | awk '/Query time/{printf "%s ",$4} /timed out/{printf "TIMEOUT "}'; done; echo
+done
+scutil --proxy | grep -E 'Enable|Proxy|Port|URLString'
+```
+
+`resolver #1` is the default resolver. Extra resolvers with a `domain` line are split DNS from a VPN, Tailscale (MagicDNS answers on `100.100.100.100` for the tailnet's domain), or a company network. A default resolver whose median is above about 100 ms, or that times out, while the public resolvers answer in under 30 ms, makes every new site feel slow even when bandwidth tests look fine.
+
+Background uploads and downloads that eat the link:
+
+```bash
+nettop -P -d -L 2 -s 5 -n -x -J bytes_in,bytes_out > $S/nettop.csv 2>/dev/null
+python3 -I - $S/nettop.csv <<'E'
+import sys
+blocks=[];cur=[]
+for l in open(sys.argv[1]):
+  if l.startswith('time,'): cur=[]; blocks.append(cur)
+  elif cur is not None: cur.append(l.rstrip().split(','))
+rows=[(int(r[2] or 0)+int(r[3] or 0),r[1],int(r[2] or 0),int(r[3] or 0)) for r in (blocks[-1] if blocks else []) if len(r)>3 and r[2].isdigit()]
+for tot,n,i,o in sorted(rows,reverse=True)[:12]: print(f'{n:40s} in {i/5e6*8:7.1f} Mbps  out {o/5e6*8:7.1f} Mbps')
+E
+```
+
+Typical hidden hogs: cloud sync (`bird`/`cloudd` for iCloud, Google Drive, Dropbox, OneDrive), Time Machine to a network disk, Photos uploads, screen recorders uploading, software updates (`softwareupdated`, `nsurlsessiond`), and agent tools pulling models or packages.
+
+### 6.3 Tailscale: direct, peer relay, or DERP
+
+```bash
+TS=$(command -v tailscale || echo /Applications/Tailscale.app/Contents/MacOS/Tailscale); export TAILSCALE_BE_CLI=1
+[ -x "$TS" ] || TS=
+[ -n "$TS" ] && {
+"$TS" version | head -1
+"$TS" status --json > $S/ts.json
+python3 -I - $S/ts.json <<'E'
+import json,sys
+d=json.load(open(sys.argv[1])); s=d.get('Self',{})
+print('backend',d.get('BackendState'),'self',s.get('HostName'),'online',s.get('Online'),'exit node',(d.get('ExitNodeStatus') or {}).get('TailscaleIPs'))
+print('health',d.get('Health'))
+for p in (d.get('Peer') or {}).values():
+  if not p.get('Online'): continue
+  path = 'direct '+p['CurAddr'] if p.get('CurAddr') else ('peer-relay '+p['PeerRelay'] if p.get('PeerRelay') else 'DERP '+str(p.get('Relay')))
+  print(f"{p.get('HostName','?'):24s} {path:34s} active={p.get('Active')} exit={p.get('ExitNode')} rx={p.get('RxBytes',0)//1_000_000}MB")
+E
+"$TS" netcheck
+}
+```
+
+`tailscale ping` shows the path for one peer and keeps going until a direct path forms (`--until-direct` is on by default, 10 pings unless `--c` says otherwise): replies `via DERP(<code>)` are relayed, `via <ip:port>` are direct.
+
+```bash
+"$TS" ping --c 20 <peer>                    # the slow peer, by name or 100.x address
+```
+
+Read `netcheck` this way:
+
+| Field | Meaning |
+|---|---|
+| `UDP: false` | Outbound UDP is blocked (hotel, captive, company network, or a local firewall such as LuLu or Little Snitch denying `tailscaled` / the Tailscale network extension). Everything falls back to DERP over HTTPS. |
+| `MappingVariesByDestIP: true` | Hard NAT on this side. Direct paths fail against another hard-NAT peer. |
+| `PortMapping:` empty (no UPnP, NAT-PMP or PCP) | The router won't open a port; with hard NAT this means relayed connections. |
+| `Nearest DERP` with high latency | Relayed traffic pays that latency twice. |
+
+Relayed peers are slow peers. Tailscale tries a **Peer Relay** in the tailnet before DERP when one exists, and DERP is shared and rate-limited, so bulk transfers over DERP are typically a few Mbps. An **exit node** routes all internet traffic through another machine, so the Mac can only be as fast as that machine's uplink and the path to it. A second VPN claiming the default route next to Tailscale also slows or breaks both.
+
+### 6.4 5G and iPhone hotspot
+
+When the path is the hotspot (6.1), the radio between the Mac and the phone and the cellular link are separate problems:
+
+- Mac ↔ phone: check the Wi-Fi table in 6.2. Channel 1–14 means the hotspot is on 2.4 GHz because **Maximize Compatibility** is on. A USB cable avoids the radio entirely and charges the phone.
+- Phone ↔ tower: if the phone is on USB and trusted, its power log shows how much energy goes to the cellular radio (`BB*` nodes, section 3.2), which rises with weak signal. A capacity under about 20 Mbps with good Mac ↔ phone signal is the cellular side: coverage, a congested cell, or the plan's hotspot cap (many plans throttle tethering after a quota).
+- Low Data Mode on the hotspot network (on the Mac or the phone) pauses background traffic and can lower video quality. It helps a capped plan and hurts speed; it is the owner's choice.
+- `networkQuality` uses a few hundred MB per run at 5G speeds; on a hotspot keep runs short (`-M 10`) and few.
+
+### 6.5 Fixes applied directly (each logged to `$UNDO`)
+
+Apply only the rows whose evidence was found in 6.1–6.4, then measure again with the same command.
+
+| Evidence | Fix applied | Undo written first |
+|---|---|---|
+| Any DNS complaint | `dscacheutil -flushcache; $SUDO killall -HUP mDNSResponder` | none needed |
+| Default resolver slow or timing out, public resolvers fast, no split DNS or company search domain in `scutil --dns`, and the default resolver isn't Tailscale's `100.100.100.100` (then the tailnet's DNS settings are the slow part) | `networksetup -setdnsservers "$SVC" 1.1.1.1 1.0.0.1 9.9.9.9 2606:4700:4700::1111` | `networksetup -setdnsservers "$SVC" <previous list, or Empty>` |
+| Configured HTTP/HTTPS proxy or PAC URL that doesn't answer (`nc -z -G 2 <host> <port>` fails, or the PAC URL doesn't download) | `networksetup -setwebproxystate "$SVC" off; networksetup -setsecurewebproxystate "$SVC" off; networksetup -setautoproxystate "$SVC" off` (only the ones that were on) | the same commands with `on` |
+| A faster connected service (Ethernet, `iPhone USB`) sits below Wi-Fi in the service order | `networksetup -ordernetworkservices <faster first, rest unchanged>` | `networksetup -ordernetworkservices <saved order>` |
+| Stuck low Tx Rate with good RSSI, gateway loss, or a self-assigned `169.254.x` address | `nohup sh -c "networksetup -setairportpower $WIFI off; sleep 3; networksetup -setairportpower $WIFI on" >/dev/null 2>&1 &` | none needed (power returns on) |
+| Periodic gateway spikes (AWDL pattern) | `$SUDO ifconfig awdl0 down` (AirDrop, AirPlay and Handoff pause until it is back up; macOS brings it back on sleep/wake, so re-measure after wake) | `sudo ifconfig awdl0 up` |
+| A non-interactive sync, backup or updater saturating the uplink or downlink | `taskpolicy -b -p <pid>` (background QoS throttles its network and disk I/O; never the browser, a call app, or the app in front) | `taskpolicy -B -p <pid>` |
+| Tailscale peer on DERP or a peer relay while `netcheck` shows UDP true | `"$TS" ping --c 30 <peer>` to drive path discovery, then `"$TS" status` again | none needed |
+| Tailscale `BackendState` not `Running`, peers stuck offline, or Health warnings about the network extension, and this session doesn't itself reach the Mac over Tailscale (`$SSH_CONNECTION` source not in `100.64.0.0/10`) | `nohup sh -c "\"$TS\" down; sleep 2; \"$TS\" up" >/dev/null 2>&1 &` | none needed (it comes back up with the same settings) |
+
+Save the state each undo line needs before changing it:
+
+```bash
+PREV_DNS=$(networksetup -getdnsservers "$SVC" | grep -q "aren't any" && echo Empty || networksetup -getdnsservers "$SVC" | tr '\n' ' ')
+echo "networksetup -setdnsservers \"$SVC\" $PREV_DNS" >> $UNDO
+networksetup -listnetworkserviceorder | sed -nE 's/^\(([0-9]+|\*)\) //p' | python3 -I -c 'import sys,shlex;print("networksetup -ordernetworkservices "+" ".join(shlex.quote(l.strip()) for l in sys.stdin))' >> $UNDO
+```
+
+Read every change back (`networksetup -getdnsservers`, `scutil --proxy`, `networksetup -listnetworkserviceorder`, `ifconfig awdl0 | grep status`, `"$TS" status`) and rerun the measurement that found the problem. If the result is not better, run the matching undo line at once and record that the fix didn't help.
+
+Settings that stay with the owner because they trade security, privacy or cost for speed: turning off an exit node or another VPN, `tailscale set --accept-dns=false` (breaks MagicDNS names), iCloud Private Relay and **Limit IP address tracking**, Low Data Mode, and router changes. Put them in the report with the number that justifies each.
+
+### 6.6 Owner steps (router, phone, tailnet)
+
+Put only the ones the evidence supports in the report:
+
+- **Router**, from Apple's recommended Wi-Fi settings: WPA3 Personal (or WPA2/WPA3 Transitional), all bands on, channel Auto, 20 MHz on 2.4 GHz and Auto width on 5/6 GHz, WMM on, and only one device doing DHCP and NAT (no double NAT). Low RPM with good capacity: turn on SQM / Smart Queue Management if the router has it.
+- **Hotspot**: iPhone Settings › Personal Hotspot › **Maximize Compatibility** off (5 GHz); prefer a USB cable; phone near a window, not in a pocket; Settings › Cellular › Cellular Data Options › Voice & Data › **5G On** where coverage is good; Data Mode › **Allow More Data on 5G** when the plan allows it.
+- **Tailscale, hard NAT or blocked UDP**: turn on UPnP, NAT-PMP or PCP on the home router; allow outbound UDP for Tailscale in any third-party firewall; a tailnet admin can add a Peer Relay on a well-connected node so relayed traffic avoids DERP. A slow exit node: choose a nearer one (`tailscale set --exit-node=auto:any` follows Tailscale's suggestion) or turn it off when the privacy it gives isn't needed.
+- **iCloud Private Relay** (System Settings › Apple Account › iCloud › Private Relay) adds a hop for Safari and DNS; if `networkQuality -p` is far worse than without `-p`, the owner can turn it off per network.
+
+## 7. Interpretation rules (lessons that prevent wrong diagnoses)
 
 - Rule out a recent OS update (2.8) before diagnosing anything long‑term.
+- "Slow internet" is several layers. Separate the radio link (gateway ping), the upstream (`networkQuality` capacity and RPM), DNS (`dig` timing) and the Tailscale path before blaming Wi-Fi.
 - `kernel_task` writing huge amounts is accounting (usually swap), not a culprit in itself. Attribute writes with `fs_usage` or the power-log coalition table.
 - A large lifetime SSD write total alone isn't a failure signal. Media errors, critical warnings and falling Available Spare are.
 
@@ -647,7 +851,7 @@ Before reporting completion:
 - Verify steady state 2–3 minutes after a mitigation (load, swap, free disk) rather than declaring recovery from an instantaneous drop.
 - When verifying iCloud sync on iOS via `devicectl` + `pymobiledevice3 syslog live`, keep the target app in the foreground until `CKFetchRecordZoneChangesOperation` completes—switching apps mid-fetch cancels it (`CKError 20`) and proves nothing.
 
-## 7. Fixes
+## 8. Fixes
 
 ### Agent-doable (Mac, or with host access)
 
@@ -663,6 +867,7 @@ brew install libimobiledevice ideviceinstaller     # missing tooling
 - Never kill processes you didn't start without the user's OK when other agents or sessions may own them. Leftovers older than the current sessions, whose parent is a dead or detached session, are the usual safe set.
 - Restarting the Mac clears swap. Recommend it; don't do it without asking.
 - Settings changes on the user's own Mac (Spotlight exclusions, login items) are applied directly when they fix the diagnosed cause.
+- Network fixes (DNS, dead proxies, service order, Wi-Fi reassociation, AWDL, uplink hogs, Tailscale path) follow section 6.5: applied directly from evidence, each with its undo line written first.
 
 ### Owner-doable (on the device; always explain, never do silently)
 
@@ -695,12 +900,15 @@ Menu paths by UI language. Use the device's language from section 1:
 | Offload app | Settings › General › iPhone Storage › app › Offload App | Ajustes › General › Almacenamiento del iPhone › app › Desinstalar app | 设置 › 通用 › iPhone储存空间 › App › 卸载App |
 | Safari data | Settings › Apps › Safari › Clear History and Website Data | Ajustes › Apps › Safari › Borrar historial y datos de sitios web | 设置 › App › Safari › 清除历史记录与网站数据 |
 | Location access | Settings › Privacy & Security › Location Services | Ajustes › Privacidad y seguridad › Localización | 设置 › 隐私与安全性 › 定位服务 |
+| Hotspot on 5 GHz | Settings › Personal Hotspot › Maximize Compatibility (off) | Ajustes › Compartir Internet › Maximizar compatibilidad (desactivar) | 设置 › 个人热点 › 最大兼容性（关闭） |
+| 5G mode | Settings › Cellular › Cellular Data Options › Voice & Data › 5G On | Ajustes › Datos móviles › Opciones de datos móviles › Voz y datos › 5G activado | 设置 › 蜂窝网络 › 蜂窝数据选项 › 语音与数据 › 5G开启 |
+| Data mode | Settings › Cellular › Cellular Data Options › Data Mode › Allow More Data on 5G | Ajustes › Datos móviles › Opciones de datos móviles › Modo de datos › Permitir más datos en 5G | 设置 › 蜂窝网络 › 蜂窝数据选项 › 数据模式 › 允许在5G网络下使用更多数据 |
 
 Translated labels can shift between OS versions. If a label doesn't match, confirm it on a screenshot of the device or from the device's UI language before sending.
 
 Third-party apps keep their own language. Give in-app paths in the app's language (for example 我 › 设置 › 通用设置 › 视频自动播放 in Weibo).
 
-## 8. Owner-facing report
+## 9. Owner-facing report
 
 Write for the device owner, who may not be the person asking.
 
@@ -718,14 +926,14 @@ Write for the device owner, who may not be the person asking.
   - a generated poster through OpenRouter (`OPENROUTER_API_KEY` from the user's global env; model `google/gemini-3-pro-image`, `modalities: ["image","text"]`, `image_config: {aspect_ratio: "9:16", image_size: "2K"}`). Give it every exact string to render, then read the image back and check every word and number. Fix small defects (a duplicated row, for example) by cropping and splicing with PIL at uniform background rows rather than regenerating, and save the deliverable to the user's report folder.
 - Optional audio: read the plan aloud in the owner's language with TTS, speaking the content directly with no meta instructions.
 
-## 9. Output contract
+## 10. Output contract
 
 Finish with:
 
 1. Device(s) checked, how they were reached (direct shell, sandbox override, Desktop Commander), and which evidence layers were read (crash logs, Jetsam, analytics, live log, sysdiagnose power log, `vm_stat`, or storage/mount audit).
 2. The root cause in one sentence, with its 3–5 strongest numbers.
 3. Corrections to earlier assumptions, if any.
-4. Fixes and storage cleanups applied by the agent (item counts, GiB staged in `~/.Trash`), each with read-back proof.
+4. Fixes and storage cleanups applied by the agent (item counts, GiB staged in `~/.Trash`), each with read-back proof; for network fixes, the before/after measurement and the path of the undo script.
 5. The owner's step list (localized), plus any blocked item or Trash-empty / remaining multi-10 GB user-data choice.
 
 ## Env vars
