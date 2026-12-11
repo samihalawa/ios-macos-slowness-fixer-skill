@@ -771,7 +771,7 @@ print('backend',d.get('BackendState'),'self',s.get('HostName'),'online',s.get('O
 print('health',d.get('Health'))
 for p in (d.get('Peer') or {}).values():
   if not p.get('Online'): continue
-  path = 'direct '+p['CurAddr'] if p.get('CurAddr') else ('peer-relay '+p['PeerRelay'] if p.get('PeerRelay') else 'DERP '+str(p.get('Relay')))
+  path = 'direct '+p['CurAddr'] if p.get('CurAddr') else ('peer-relay '+p['PeerRelay'] if p.get('PeerRelay') else (('DERP ' if p.get('Active') else 'idle, home DERP ')+str(p.get('Relay'))))
   print(f"{p.get('HostName','?'):24s} {path:34s} active={p.get('Active')} exit={p.get('ExitNode')} rx={p.get('RxBytes',0)//1_000_000}MB")
 E
 "$TS" netcheck
