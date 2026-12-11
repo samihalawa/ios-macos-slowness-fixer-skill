@@ -994,3 +994,14 @@ Finish with:
 
 - `OPENROUTER_API_KEY`: only for optional poster generation. Use the user's existing global env (`~/.env`, shell profile, or the user's secret manager). Test it with `curl -s https://openrouter.ai/api/v1/key -H "Authorization: Bearer $OPENROUTER_API_KEY"` before use; a dead key returns `User not found`.
 - `PYMOBILEDEVICE3_UDID`: optional; selects the device for `pymobiledevice3`.
+
+## 11. Mac Bulk Storage & Clutter Cleanup Guardrails (Unified)
+
+When reclaiming bulk macOS disk space in parallel 80/20 batches (`.bak`/`.tmp`/atomic browser temp files, logs, build bloat, caches, SHA-256 duplicates):
+
+- **Reversible Trash only:** move removals to `~/.Trash` (`/usr/bin/trash`) instead of irreversible deletion, and verify zero leftovers after cleanup.
+- **No truncation shortcuts:** start with full directory listings (`ls -la`) and `mdfind` for indexed folders (`~`, `~/Downloads`, `~/git`) without piping inventories through `head`/`tail`; skip iCloud dataless stubs and virtual mounts.
+- **Hard exclusions (NEVER delete or overwrite):**
+  - AI agent sessions, transcripts, memories, skills, and live settings: `~/.codex/{sessions,archived_sessions,memories,memories_v2,memories_extensions,thread_history_1.sqlite*,state_5.sqlite*,skills,agents,rules,AGENTS.md,config.toml,auth.json}`, `~/.claude/{projects,history.jsonl,agents,commands,skills,settings.json,.claude.json,CLAUDE.md}`, `~/.gemini/antigravity/{brain,conversations,conversation_summaries.db*,GEMINI.md,settings.json}`, and exported `session-export-*` bundles.
+  - Always-on user recordings & native stores: `~/.screenpipe`, Apple Notes (`group.com.apple.notes`), Voice Memos (`group.com.apple.VoiceMemos.shared`), and personal photos/videos unless SHA-256 identical to a surviving copy.
+  - Structured bundles: vendor JDK/JRE runtimes, tender/legal submission packs, WhatsApp export trees, `.cargo` registries, and legal/forensic evidence directories.
